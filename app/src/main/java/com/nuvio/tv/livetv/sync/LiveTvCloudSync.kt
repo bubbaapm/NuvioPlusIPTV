@@ -699,16 +699,29 @@ class LiveTvCloudSync @Inject constructor(
 
     private suspend fun callOnce(uid: String, method: String, path: String, body: JSONObject?): Reply = withContext(Dispatchers.IO) {
         val token = tokenFor(uid)
-            ?: return@withContext Reply(401, null)
+        if (token == null) {
+            android.util.Log.w("LiveTvCloudSync", "Setup sync skipped: no matching account session")
+            return@withContext Reply(401, null)
+        }
+        val endpoint = ForkService.syncPath(path)
+        android.util.Log.i("LiveTvCloudSync", "Request method=$method path=$endpoint appKeyConfigured=${ForkService.hasKey} publishableKeyConfigured=${serverConfiguration.publishableKey.isNotBlank()}")
         val request = Request.Builder()
-            .url(CLOUD_URL + ForkService.syncPath(path))
+            .url(CLOUD_URL + endpoint)
             .header("Authorization", "Bearer $token")
             .header("apikey", serverConfiguration.publishableKey)
             .apply { if (ForkService.hasKey) header(ForkService.HEADER, ForkService.appKey) }
             .method(method, body?.toString()?.toRequestBody(json))
             .build()
-        http.newCall(request).execute().use { response ->
-            Reply(response.code, runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull())
+        try {
+            http.newCall(request).execute().use { response ->
+                val parsed = runCatching { JSONObject(response.body?.string().orEmpty()) }.getOrNull()
+                android.util.Log.i("LiveTvCloudSync", "Response method=$method path=$endpoint status=${response.code} jsonPresent=${parsed != null}")
+                Reply(response.code, parsed)
+            }
+        } catch (e: java.io.IOException) {
+            // Avoid logging URLs, headers, response bodies or exception messages containing credentials.
+            android.util.Log.w("LiveTvCloudSync", "Request failed method=$method path=$endpoint exception=${e.javaClass.simpleName}")
+            throw e
         }
     }
 
