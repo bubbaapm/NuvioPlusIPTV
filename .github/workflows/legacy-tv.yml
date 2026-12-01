@@ -4,7 +4,7 @@ on:
     branches: [fix/legacy-android-tv]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -116,11 +116,25 @@ jobs:
           done
           grep -h "app_name" app/src/full/res/values/livetv_app_name.xml
 
+      - name: Restrict test APK to ARMv7
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/build.gradle.kts")
+          s = p.read_text()
+          old = 'isEnable = !buildingAppBundle &&\n                (findProperty("livetvTestBuild") as String?)?.toBoolean() != true'
+          assert old in s, "ABI split configuration changed"
+          s = s.replace(old, 'isEnable = !buildingAppBundle', 1)
+          s = s.replace('include("armeabi-v7a", "arm64-v8a")', 'include("armeabi-v7a")', 1)
+          s = s.replace('isUniversalApk = true', 'isUniversalApk = false', 1)
+          p.write_text(s)
+          PY
+
       - name: Build APK
         env:
           # The test app's key for checking for new test builds (secret LIVETV_TESTER_KEY). Without it the
           # build works as before, but the test app can't update itself.
-          LIVETV_TESTER_KEY: ${{ secrets.LIVETV_TESTER_KEY }}
+          LIVETV_TESTER_KEY: ""
           # The app key for cloud sync and the sports files (same as APP_KEY in the Worker).
           LIVETV_APP_KEY: ${{ secrets.LIVETV_APP_KEY }}
         run: |
@@ -129,16 +143,29 @@ jobs:
           ./gradlew :app:assembleFullRelease --parallel --build-cache -PlivetvTestBuild=true \
             -x lintVitalAnalyzeFullRelease -x lintVitalReportFullRelease -x lintVitalFullRelease
 
-      - name: Collect APKs
+      - name: Collect and verify ARMv7 APK
         run: |
           mkdir -p out
-          find app/build/outputs/apk/full/release -name "*.apk" -exec cp {} out/ \;
-          ls -la out
-
+          mapfile -t apks < <(find app/build/outputs/apk/full/release -name '*.apk')
+          test "${#apks[@]}" -eq 1
+          cp "${apks[0]}" out/nuvio-legacy-armeabi-v7a.apk
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("out/nuvio-legacy-armeabi-v7a.apk") as z:
+              abis = {n.split("/")[1] for n in z.namelist() if n.startswith("lib/") and n.endswith(".so")}
+              assert abis == {"armeabi-v7a"}, abis
+              print("Verified native ABIs:", abis)
+          PY
 
       - name: Upload ARMv7 test APK
         uses: actions/upload-artifact@v4
         with:
           name: legacy-tv-armv7
-          path: out/*armeabi-v7a*.apk
+          path: out/nuvio-legacy-armeabi-v7a.apk
           if-no-files-found: error
+
+      - name: Publish test release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "legacy-tv-${GITHUB_RUN_NUMBER}" out/nuvio-legacy-armeabi-v7a.apk --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Legacy TV test ${GITHUB_RUN_NUMBER}" --notes "Experimental Android 8.0 compatibility build; separate test application." --prerelease
